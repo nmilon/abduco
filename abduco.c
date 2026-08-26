@@ -31,6 +31,7 @@
 #include <unistd.h>
 #include <pwd.h>
 #include <sys/select.h>
+#include <poll.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <sys/types.h>
@@ -147,7 +148,14 @@ static ssize_t write_all(int fd, const char *buf, size_t len) {
 	while (len > 0) {
 		ssize_t res = write(fd, buf, len);
 		if (res < 0) {
-			if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				/* Peer's receive buffer is full — wait until the socket is
+				 * writable again instead of busy-spinning at 100% CPU (issue #69). */
+				struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+				poll(&pfd, 1, -1);
+				continue;
+			}
+			if (errno == EINTR)
 				continue;
 			return -1;
 		}
@@ -165,9 +173,17 @@ static ssize_t read_all(int fd, char *buf, size_t len) {
 	while (len > 0) {
 		ssize_t res = read(fd, buf, len);
 		if (res < 0) {
-			if (errno == EWOULDBLOCK)
-				return ret - len;
-			if (errno == EAGAIN || errno == EINTR)
+			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				/* Non-blocking socket: the rest of this packet is still in
+				 * flight (a peer always writes a whole packet in one
+				 * write_all). Wait for it instead of returning a short count,
+				 * which recv_packet would treat as a fatal disconnect and drop
+				 * a live session on heavy output (issue #69). */
+				struct pollfd pfd = { .fd = fd, .events = POLLIN };
+				poll(&pfd, 1, -1);
+				continue;
+			}
+			if (errno == EINTR)
 				continue;
 			return -1;
 		}
